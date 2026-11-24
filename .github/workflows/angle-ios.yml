@@ -63,27 +63,17 @@ jobs:
       - name: Build
         working-directory: ${{ runner.temp }}/src/angle
         run: |
-          # Metal only (no desktop GL, Vulkan, SwiftShader or WebGPU), no tests,
+          # Same args as ghera/ANGLE-iOS (MIT), a working iOS build script:
           # release, unsigned (the app's signing tool signs the frameworks).
-          # use_custom_libcxx=false: link against the system libc++ so ANGLE's
-          # C++ runtime can't clash with the app's.
+          # ANGLE picks its backends for iOS itself (Metal is the iOS one).
           gn gen out/ios --args='
             target_os="ios"
             target_cpu="arm64"
             target_environment="device"
             ios_deployment_target="14.0"
+            ios_enable_code_signing=false
             is_debug=false
             is_component_build=false
-            symbol_level=0
-            use_custom_libcxx=false
-            ios_enable_code_signing=false
-            angle_enable_metal=true
-            angle_enable_gl=false
-            angle_enable_vulkan=false
-            angle_enable_swiftshader=false
-            angle_enable_wgpu=false
-            angle_enable_null=false
-            angle_build_tests=false
           '
           autoninja -C out/ios libEGL libGLESv2
 
@@ -96,6 +86,10 @@ jobs:
           for lib in libEGL libGLESv2; do
             FW=$(find out/ios -maxdepth 2 -name "$lib.framework" -type d | head -1)
             if [ -z "$FW" ]; then echo "no $lib.framework in out/ios"; exit 1; fi
+            # Version keys the frameworks' Info.plist needs for signing and
+            # install (ghera/ANGLE-iOS sets the same).
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.0.0" "$FW/Info.plist" || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 1.0.0" "$FW/Info.plist"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 1" "$FW/Info.plist" || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string 1" "$FW/Info.plist"
             xcodebuild -create-xcframework -framework "$FW" -output "$OUT/$lib.xcframework"
           done
           # Standard Khronos headers (EGL/, GLES3/, KHR/) for projectM to compile against.
