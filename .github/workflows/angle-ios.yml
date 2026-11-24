@@ -1,0 +1,121 @@
+# SuperViewer2: builds ANGLE (OpenGL ES 3 on Metal, BSD-3) for iOS arm64
+# devices as libEGL.xcframework + libGLESv2.xcframework plus the Khronos
+# headers, and optionally publishes them as a GitHub Release. projectM
+# (LiamGFX/projectm, projectm-ios.yml) builds against these headers and the
+# app embeds the two frameworks.
+#
+# Run: Actions -> ANGLE iOS -> Run workflow. Leave "angle_ref" empty to use
+# the ANGLE commit that current stable Chrome for iOS ships (a tested combo).
+name: ANGLE iOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      angle_ref:
+        description: ANGLE commit (empty = the one stable Chrome for iOS uses)
+        default: ''
+      publish:
+        description: Publish a GitHub Release (angle-ios-<short commit>)
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 180
+    steps:
+      - name: depot_tools
+        run: |
+          git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$RUNNER_TEMP/depot_tools"
+          echo "$RUNNER_TEMP/depot_tools" >> "$GITHUB_PATH"
+
+      - name: Pick ANGLE commit
+        run: |
+          REF='${{ inputs.angle_ref }}'
+          if [ -z "$REF" ]; then
+            REF=$(curl -s "https://chromiumdash.appspot.com/fetch_releases?channel=Stable&platform=iOS&num=1" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["hashes"]["angle"])')
+          fi
+          echo "ANGLE commit: $REF"
+          echo "REF=$REF" >> "$GITHUB_ENV"
+          echo "SHORT=${REF:0:10}" >> "$GITHUB_ENV"
+
+      - name: Fetch ANGLE
+        run: |
+          mkdir -p "$RUNNER_TEMP/src" && cd "$RUNNER_TEMP/src"
+          git clone https://chromium.googlesource.com/angle/angle angle
+          cd angle && git checkout "$REF"
+          # target_os ios: gclient pulls the iOS toolchain bits standalone
+          # ANGLE needs to build for iOS.
+          cat > ../.gclient <<'EOF'
+          solutions = [{
+            "name": "angle",
+            "url": "https://chromium.googlesource.com/angle/angle.git",
+            "deps_file": "DEPS",
+            "managed": False,
+          }]
+          target_os = ["ios"]
+          EOF
+          cd .. && gclient sync --no-history --shallow -j 8
+
+      - name: Build
+        working-directory: ${{ runner.temp }}/src/angle
+        run: |
+          # Metal only (no desktop GL, Vulkan, SwiftShader or WebGPU), no tests,
+          # release, unsigned (the app's signing tool signs the frameworks).
+          # use_custom_libcxx=false: link against the system libc++ so ANGLE's
+          # C++ runtime can't clash with the app's.
+          gn gen out/ios --args='
+            target_os="ios"
+            target_cpu="arm64"
+            target_environment="device"
+            ios_deployment_target="14.0"
+            is_debug=false
+            is_component_build=false
+            symbol_level=0
+            use_custom_libcxx=false
+            ios_enable_code_signing=false
+            angle_enable_metal=true
+            angle_enable_gl=false
+            angle_enable_vulkan=false
+            angle_enable_swiftshader=false
+            angle_enable_wgpu=false
+            angle_enable_null=false
+            angle_build_tests=false
+          '
+          autoninja -C out/ios libEGL libGLESv2
+
+      - name: Package
+        working-directory: ${{ runner.temp }}/src/angle
+        run: |
+          OUT="$GITHUB_WORKSPACE/pkg" && mkdir -p "$OUT"
+          ls out/ios | grep -Ei 'egl|gles' || true
+          # On iOS, ANGLE's library targets come out as .framework bundles.
+          for lib in libEGL libGLESv2; do
+            FW=$(find out/ios -maxdepth 2 -name "$lib.framework" -type d | head -1)
+            if [ -z "$FW" ]; then echo "no $lib.framework in out/ios"; exit 1; fi
+            xcodebuild -create-xcframework -framework "$FW" -output "$OUT/$lib.xcframework"
+          done
+          # Standard Khronos headers (EGL/, GLES3/, KHR/) for projectM to compile against.
+          mkdir -p "$OUT/include"
+          cp -R include/EGL include/GLES2 include/GLES3 include/KHR "$OUT/include/"
+          cp LICENSE "$OUT/LICENSE.ANGLE"
+          echo "$REF" > "$OUT/ANGLE_COMMIT"
+          NAME="angle-ios-arm64-$SHORT"
+          (cd "$OUT" && tar -czf "$GITHUB_WORKSPACE/$NAME.tar.gz" .)
+          cd "$GITHUB_WORKSPACE"
+          shasum -a 256 "$NAME.tar.gz" | tee "$NAME.tar.gz.sha256"
+          echo "ASSET=$NAME" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}.tar.gz*
+
+      - name: Release
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "angle-ios-$SHORT" "$ASSET.tar.gz" "$ASSET.tar.gz.sha256" --repo "$GITHUB_REPOSITORY" --title "angle-ios-$SHORT" --notes "ANGLE $REF for iOS arm64 devices (Metal only), as xcframeworks + Khronos headers."
