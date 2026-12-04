@@ -79,9 +79,11 @@ jobs:
           # release, unsigned (the app's signing tool signs the frameworks).
           # ANGLE picks its backends for iOS itself (Metal is the iOS one).
           # tvOS adds target_platform="tvos" and its own minimum (15.0, the
-          # same as SV2's tvOS app); iOS keeps its args.
+          # same as SV2's tvOS app); iOS keeps its args. Chromium's build
+          # asserts use_blink=true for tvOS (its tvOS port is Blink-only);
+          # the flag is Chromium's, ANGLE itself doesn't use it.
           if [ "$PLATFORM" = tvos ]; then
-            EXTRA='target_platform="tvos"'
+            EXTRA='target_platform="tvos" use_blink=true'
             MIN=15.0
           else
             EXTRA=''
