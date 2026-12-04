@@ -1,23 +1,33 @@
-# SuperViewer2: builds ANGLE (OpenGL ES 3 on Metal, BSD-3) for iOS arm64
-# devices as libEGL.xcframework + libGLESv2.xcframework plus the Khronos
+# SuperViewer2: builds ANGLE (OpenGL ES 3 on Metal, BSD-3) for iOS or tvOS
+# arm64 devices as libEGL.xcframework + libGLESv2.xcframework plus the Khronos
 # headers, and optionally publishes them as a GitHub Release. projectM
 # (LiamGFX/projectm, projectm-ios.yml) builds against these headers and the
 # app embeds the two frameworks.
 #
-# Run: Actions -> ANGLE iOS -> Run workflow. Leave "angle_ref" empty to use
-# the ANGLE commit that current stable Chrome for iOS ships (a tested combo).
+# Run: Actions -> ANGLE iOS -> Run workflow, pick the platform. Leave
+# "angle_ref" empty to use the ANGLE commit that current stable Chrome for iOS
+# ships (a tested combo); for tvOS, use the same commit as the iOS release so
+# both platforms run the same ANGLE.
+#
+# tvOS (Dec 4): Chromium's build (which ANGLE uses) builds tvOS as
+# target_os="ios" with target_platform="tvos"; everything else is the same.
 name: ANGLE iOS
 
 on:
   workflow_dispatch:
     inputs:
+      platform:
+        description: Platform to build for
+        type: choice
+        options: [ios, tvos]
+        default: ios
       angle_ref:
         description: ANGLE commit (empty = the one stable Chrome for iOS uses)
         default: ''
       publish:
-        description: Publish a GitHub Release (angle-ios-<short commit>)
+        description: Publish a GitHub Release (angle-<platform>-<short commit>)
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: write
@@ -26,6 +36,8 @@ jobs:
   build:
     runs-on: macos-latest
     timeout-minutes: 180
+    env:
+      PLATFORM: ${{ inputs.platform }}
     steps:
       - name: depot_tools
         run: |
@@ -66,15 +78,25 @@ jobs:
           # Same args as ghera/ANGLE-iOS (MIT), a working iOS build script:
           # release, unsigned (the app's signing tool signs the frameworks).
           # ANGLE picks its backends for iOS itself (Metal is the iOS one).
-          gn gen out/ios --args='
-            target_os="ios"
-            target_cpu="arm64"
-            target_environment="device"
-            ios_deployment_target="14.0"
+          # tvOS adds target_platform="tvos" and its own minimum (15.0, the
+          # same as SV2's tvOS app); iOS keeps its args.
+          if [ "$PLATFORM" = tvos ]; then
+            EXTRA='target_platform="tvos"'
+            MIN=15.0
+          else
+            EXTRA=''
+            MIN=14.0
+          fi
+          gn gen out/ios --args="
+            target_os=\"ios\"
+            $EXTRA
+            target_cpu=\"arm64\"
+            target_environment=\"device\"
+            ios_deployment_target=\"$MIN\"
             ios_enable_code_signing=false
             is_debug=false
             is_component_build=false
-          '
+          "
           autoninja -C out/ios libEGL libGLESv2
 
       - name: Package
@@ -97,7 +119,7 @@ jobs:
           cp -R include/EGL include/GLES2 include/GLES3 include/KHR "$OUT/include/"
           cp LICENSE "$OUT/LICENSE.ANGLE"
           echo "$REF" > "$OUT/ANGLE_COMMIT"
-          NAME="angle-ios-arm64-$SHORT"
+          NAME="angle-$PLATFORM-arm64-$SHORT"
           (cd "$OUT" && tar -czf "$GITHUB_WORKSPACE/$NAME.tar.gz" .)
           cd "$GITHUB_WORKSPACE"
           shasum -a 256 "$NAME.tar.gz" | tee "$NAME.tar.gz.sha256"
@@ -112,4 +134,25 @@ jobs:
         if: inputs.publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "angle-ios-$SHORT" "$ASSET.tar.gz" "$ASSET.tar.gz.sha256" --repo "$GITHUB_REPOSITORY" --title "angle-ios-$SHORT" --notes "ANGLE $REF for iOS arm64 devices (Metal only), as xcframeworks + Khronos headers."
+          TAG: angle-${{ inputs.platform }}-${{ env.SHORT }}
+        # Re-running for the same tag replaces the files of the existing
+        # release (--clobber) instead of failing because the tag exists.
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET.tar.gz" "$ASSET.tar.gz.sha256" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "$ASSET.tar.gz" "$ASSET.tar.gz.sha256" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes "ANGLE $REF for $PLATFORM arm64 devices (Metal only), as xcframeworks + Khronos headers."
+          fi
+
+      - name: Check the published file
+        if: inputs.publish
+        env:
+          TAG: angle-${{ inputs.platform }}-${{ env.SHORT }}
+        # Downloads the asset from the release URL and checks it against this
+        # build's hash, then prints both for the projectM workflow.
+        run: |
+          URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$ASSET.tar.gz"
+          curl -fsSL -o check.tar.gz "$URL"
+          HASH=$(cut -d' ' -f1 "$ASSET.tar.gz.sha256")
+          echo "$HASH  check.tar.gz" | shasum -a 256 -c
+          printf 'URL: %s\nSHA-256: %s\n' "$URL" "$HASH" | tee -a "$GITHUB_STEP_SUMMARY"
