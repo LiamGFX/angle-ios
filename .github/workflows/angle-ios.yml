@@ -11,6 +11,13 @@
 #
 # tvOS (Dec 4): Chromium's build (which ANGLE uses) builds tvOS as
 # target_os="ios" with target_platform="tvos"; everything else is the same.
+#
+# Dec 6: patches/angle-es3-legacy-gpu.patch (from RoonVis) is applied to
+# both platforms, so A8 to A10X GPUs (first Apple TV 4K, A10 iPhones/iPads)
+# get OpenGL ES 3.0 (experimental, see the patch). A11 and later are
+# unchanged: ANGLE already returns ES 3.0 for them before the patched lines.
+# Patching both keeps iOS and tvOS on identical ANGLE. Releases are named
+# angle-<platform>-<commit>-legacy-es3, so they never replace an unpatched one.
 name: ANGLE iOS
 
 on:
@@ -39,6 +46,9 @@ jobs:
     env:
       PLATFORM: ${{ inputs.platform }}
     steps:
+      # This repo, for patches/ (applied to tvOS builds).
+      - uses: actions/checkout@v4
+
       - name: depot_tools
         run: |
           git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$RUNNER_TEMP/depot_tools"
@@ -52,13 +62,22 @@ jobs:
           fi
           echo "ANGLE commit: $REF"
           echo "REF=$REF" >> "$GITHUB_ENV"
-          echo "SHORT=${REF:0:10}" >> "$GITHUB_ENV"
+          SHORT=${REF:0:10}
+          # Patched builds get their own name (see the header).
+          VARIANT=-legacy-es3
+          echo "SHORT=$SHORT" >> "$GITHUB_ENV"
+          echo "TAG=angle-$PLATFORM-$SHORT$VARIANT" >> "$GITHUB_ENV"
+          echo "ASSET=angle-$PLATFORM-arm64-$SHORT$VARIANT" >> "$GITHUB_ENV"
 
       - name: Fetch ANGLE
         run: |
           mkdir -p "$RUNNER_TEMP/src" && cd "$RUNNER_TEMP/src"
           git clone https://chromium.googlesource.com/angle/angle angle
           cd angle && git checkout "$REF"
+          # ES 3.0 on A8 to A10X GPUs (see the header). tr drops any CR line
+          # endings a Windows checkout may have added.
+          tr -d '\r' < "$GITHUB_WORKSPACE/patches/angle-es3-legacy-gpu.patch" | git apply -v
+          echo "angle-es3-legacy-gpu.patch (from RoonVis)" > "$RUNNER_TEMP/PATCHES"
           # target_os ios: gclient pulls the iOS toolchain bits standalone
           # ANGLE needs to build for iOS.
           cat > ../.gclient <<'EOF'
@@ -121,11 +140,11 @@ jobs:
           cp -R include/EGL include/GLES2 include/GLES3 include/KHR "$OUT/include/"
           cp LICENSE "$OUT/LICENSE.ANGLE"
           echo "$REF" > "$OUT/ANGLE_COMMIT"
-          NAME="angle-$PLATFORM-arm64-$SHORT"
-          (cd "$OUT" && tar -czf "$GITHUB_WORKSPACE/$NAME.tar.gz" .)
+          # A patched build lists its patches.
+          if [ -f "$RUNNER_TEMP/PATCHES" ]; then cp "$RUNNER_TEMP/PATCHES" "$OUT/"; fi
+          (cd "$OUT" && tar -czf "$GITHUB_WORKSPACE/$ASSET.tar.gz" .)
           cd "$GITHUB_WORKSPACE"
-          shasum -a 256 "$NAME.tar.gz" | tee "$NAME.tar.gz.sha256"
-          echo "ASSET=$NAME" >> "$GITHUB_ENV"
+          shasum -a 256 "$ASSET.tar.gz" | tee "$ASSET.tar.gz.sha256"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -136,20 +155,17 @@ jobs:
         if: inputs.publish
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: angle-${{ inputs.platform }}-${{ env.SHORT }}
         # Re-running for the same tag replaces the files of the existing
         # release (--clobber) instead of failing because the tag exists.
         run: |
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release upload "$TAG" "$ASSET.tar.gz" "$ASSET.tar.gz.sha256" --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$TAG" "$ASSET.tar.gz" "$ASSET.tar.gz.sha256" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes "ANGLE $REF for $PLATFORM arm64 devices (Metal only), as xcframeworks + Khronos headers."
+            gh release create "$TAG" "$ASSET.tar.gz" "$ASSET.tar.gz.sha256" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes "ANGLE $REF for $PLATFORM arm64 devices (Metal only), as xcframeworks + Khronos headers. Patched: ES 3.0 on A8 to A10X GPUs (experimental, from RoonVis)."
           fi
 
       - name: Check the published file
         if: inputs.publish
-        env:
-          TAG: angle-${{ inputs.platform }}-${{ env.SHORT }}
         # Downloads the asset from the release URL and checks it against this
         # build's hash, then prints both for the projectM workflow.
         run: |

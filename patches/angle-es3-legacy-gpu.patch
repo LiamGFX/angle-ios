@@ -1,0 +1,30 @@
+SuperViewer2: lets ANGLE's Metal backend offer OpenGL ES 3.0 on Apple GPU
+family 2/3 (A8 to A10X), so the visualizer can start on the first Apple TV 4K
+(A10X, 2017). Upstream ANGLE only offers ES 3.0 from family 4 (A11) up.
+Experimental: GPU features missing below family 4 can show up as GL errors or
+wrong drawing rather than a clean failure. Applied to tvOS builds only (every
+iPhone on current iOS is A12 or later).
+
+From RoonVis (https://github.com/keeper-of-memes/RoonVis, MIT,
+Copyright (c) 2026 keeper-of-memes; licence in LICENSE.RoonVis), unchanged.
+git apply ignores this text before the first "diff --git" line.
+
+diff --git a/src/libANGLE/renderer/metal/DisplayMtl.mm b/src/libANGLE/renderer/metal/DisplayMtl.mm
+index ac0d8a3..61c216a 100644
+--- a/src/libANGLE/renderer/metal/DisplayMtl.mm
++++ b/src/libANGLE/renderer/metal/DisplayMtl.mm
+@@ -439,6 +439,14 @@ bool IsMetalDisplayAvailable()
+     {
+         return mtl::kMaxSupportedGLVersion;
+     }
++    // RoonVis experiment: report ES 3.0 on Apple GPU family 2/3 (A8-A10X) to
++    // test whether projectM's ES3 usage subset actually works there. Upstream
++    // gates ES3 at family 4 (A11+); features genuinely missing below that may
++    // surface as GL errors or wrong rendering rather than a clean refusal.
++    if (supportsEitherGPUFamily(2, 1))
++    {
++        return gl::Version(3, 0);
++    }
+     return gl::Version(2, 0);
+ #endif
+ }
