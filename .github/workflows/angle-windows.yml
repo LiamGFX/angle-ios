@@ -43,6 +43,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Chromium's build asks vcvarsall for the exact Windows SDK it was
+      # written against (SDK_VERSION in build/toolchain/win/setup_toolchain.py,
+      # 10.0.28000.0 as of Dec 2026, no override), which the runner image
+      # doesn't have. Install it from Microsoft's own installer link: the
+      # 10.0.28000.2270 build Chromium's build/vs_toolchain.py names, with the
+      # C++ headers and libraries for every CPU the build uses (x86 for host
+      # tools, x64, arm64) and the Debugging Tools. If Chromium moves to a newer
+      # SDK, the build's error names it: take that build's Installer link from
+      # learn.microsoft.com/windows/apps/windows-sdk/downloads.
+      - name: Windows SDK 10.0.28000
+        shell: pwsh
+        run: |
+          $setup = "$env:RUNNER_TEMP\winsdksetup.exe"
+          Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/?linkid=2370315" -OutFile $setup
+          $p = Start-Process -FilePath $setup -Wait -PassThru -ArgumentList @(
+            '/features', 'OptionId.DesktopCPPx86', 'OptionId.DesktopCPPx64', 'OptionId.DesktopCPParm64', 'OptionId.WindowsDesktopDebuggers',
+            '/quiet', '/norestart', '/ceip', 'off')
+          if ($p.ExitCode -ne 0) { Write-Error "Windows SDK installer exit code $($p.ExitCode)"; exit 1 }
+          if (-not (Test-Path "$env:WINSDK\Include\10.0.28000.0\um")) { Write-Error "SDK 10.0.28000.0 headers not found after install"; exit 1 }
+
       # Chromium's build needs the SDK's arm64 dbghelp.dll (Debugging Tools
       # for Windows), and SV2 ships the SDK's arm64 d3dcompiler_47.dll with
       # ANGLE (as media_kit's archive does). Older SDKs lacked arm64 Redist
