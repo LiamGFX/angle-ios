@@ -98,8 +98,11 @@ jobs:
           echo "ANGLE commit: $REF"
           SHORT=${REF:0:10}
           echo "REF=$REF" >> "$GITHUB_ENV"
-          echo "TAG=angle-windows-$SHORT" >> "$GITHUB_ENV"
-          echo "ASSET=angle-windows-arm64-$SHORT" >> "$GITHUB_ENV"
+          # -d3d: built with Direct3D only (no WebGPU or tracing), so it never
+          # replaces the files of the first, larger angle-windows-<commit>
+          # release that a pinned SHA-256 may still point at.
+          echo "TAG=angle-windows-$SHORT-d3d" >> "$GITHUB_ENV"
+          echo "ASSET=angle-windows-arm64-$SHORT-d3d" >> "$GITHUB_ENV"
 
       - name: Fetch ANGLE
         shell: pwsh
@@ -125,7 +128,11 @@ jobs:
         run: |
           # Release, static runtime parts inside the two DLLs (no component
           # build, so no extra DLLs such as zlib to ship). Tests and samples
-          # off: only libEGL and libGLESv2 are needed.
+          # off: only libEGL and libGLESv2 are needed. Only the Direct3D
+          # backends: the WebGPU one (on by default in standalone builds)
+          # brings in Dawn with its own SwiftShader, Vulkan and DirectX shader
+          # compiler, and Perfetto tracing brings protobuf and abseil. The
+          # first run built all of them: about 6,100 steps and 92 minutes.
           # Written to args.gn rather than passed as --args: PowerShell drops
           # the double quotes when it calls gn.bat, so target_os="win" would
           # reach gn as a bare (undefined) identifier.
@@ -139,6 +146,8 @@ jobs:
           angle_enable_vulkan = false
           angle_enable_swiftshader = false
           angle_enable_gl = false
+          angle_enable_wgpu = false
+          angle_enable_perfetto = false
           '@ | Out-File -FilePath out/win-arm64/args.gn -Encoding ascii
           gn gen out/win-arm64
           autoninja -C out/win-arm64 libEGL libGLESv2
