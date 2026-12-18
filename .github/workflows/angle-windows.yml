@@ -106,17 +106,21 @@ jobs:
           # Release, static runtime parts inside the two DLLs (no component
           # build, so no extra DLLs such as zlib to ship). Tests and samples
           # off: only libEGL and libGLESv2 are needed.
-          $gnArgs = @(
-            'target_os="win"'
-            'target_cpu="arm64"'
-            'is_debug=false'
-            'is_component_build=false'
-            'angle_build_tests=false'
-            'angle_enable_vulkan=false'
-            'angle_enable_swiftshader=false'
-            'angle_enable_gl=false'
-          ) -join ' '
-          gn gen out/win-arm64 "--args=$gnArgs"
+          # Written to args.gn rather than passed as --args: PowerShell drops
+          # the double quotes when it calls gn.bat, so target_os="win" would
+          # reach gn as a bare (undefined) identifier.
+          New-Item -ItemType Directory -Force out/win-arm64 | Out-Null
+          @'
+          target_os = "win"
+          target_cpu = "arm64"
+          is_debug = false
+          is_component_build = false
+          angle_build_tests = false
+          angle_enable_vulkan = false
+          angle_enable_swiftshader = false
+          angle_enable_gl = false
+          '@ | Out-File -FilePath out/win-arm64/args.gn -Encoding ascii
+          gn gen out/win-arm64
           autoninja -C out/win-arm64 libEGL libGLESv2
 
       - name: Package
