@@ -170,7 +170,9 @@ jobs:
                   bad.append(f.name)
           sys.exit(f"not arm64: {bad}" if bad else 0)
           PY
-          (cd "$OUT" && tar -czf "$GITHUB_WORKSPACE/$ASSET.tar.gz" .)
+          # Relative output path: Git Bash's tar reads the "D:" of an absolute
+          # Windows path as a remote host name and fails.
+          (cd "$OUT" && tar -czf "../$ASSET.tar.gz" .)
           cd "$GITHUB_WORKSPACE"
           sha256sum "$ASSET.tar.gz" | tee "$ASSET.tar.gz.sha256"
 
