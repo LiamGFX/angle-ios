@@ -1,0 +1,182 @@
+# SuperViewer2: builds ANGLE (OpenGL ES on Direct3D 11, BSD-3) for Windows
+# arm64 and optionally publishes it as a GitHub Release. The archive has the
+# same layout as the x64 ANGLE archive media_kit downloads (include/, lib/
+# with the libEGL.dll.lib and libGLESv2.dll.lib import libraries, and the
+# DLLs at the top), so SV2's arm64 Windows build can put it where media_kit
+# expects ANGLE and media_kit_video links against it unchanged.
+#
+# Run: Actions -> ANGLE Windows -> Run workflow. Leave "angle_ref" empty to
+# use the ANGLE commit that current stable Chrome for Windows ships (a tested
+# combo, the same rule as angle-ios.yml).
+#
+# Built on an x64 runner: Chromium's build (which ANGLE uses) cross-compiles
+# for arm64 with target_cpu="arm64", the way Chrome's own Windows arm64
+# builds are made. Only the Direct3D backends are built: media_kit asks ANGLE
+# for Direct3D 11, so Vulkan, SwiftShader and desktop GL are left out (the
+# vcpkg "angle" port also builds only the Direct3D renderer on Windows).
+name: ANGLE Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      angle_ref:
+        description: ANGLE commit (empty = the one stable Chrome for Windows uses)
+        default: ''
+      publish:
+        description: Publish a GitHub Release (angle-windows-<short commit>)
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 240
+    env:
+      # Use the runner's Visual Studio and Windows SDK; without this,
+      # depot_tools tries to download Google's internal toolchain.
+      DEPOT_TOOLS_WIN_TOOLCHAIN: '0'
+      # Where the Windows SDK lives on the runner (checked below).
+      WINSDK: C:\Program Files (x86)\Windows Kits\10
+    steps:
+      - uses: actions/checkout@v4
+
+      # Chromium's build needs the SDK's arm64 dbghelp.dll (Debugging Tools
+      # for Windows), and SV2 ships the SDK's arm64 d3dcompiler_47.dll with
+      # ANGLE (as media_kit's archive does). Older SDKs lacked arm64 Redist
+      # files, so check both up front for a clear error instead of a failed
+      # build an hour in.
+      - name: Check the Windows SDK
+        shell: pwsh
+        run: |
+          $need = @("$env:WINSDK\Debuggers\arm64\dbghelp.dll", "$env:WINSDK\Redist\D3D\arm64\d3dcompiler_47.dll")
+          $missing = $need | Where-Object { -not (Test-Path $_) }
+          if ($missing) { Write-Error ("Missing from the runner's Windows SDK:`n" + ($missing -join "`n")); exit 1 }
+          $need | ForEach-Object { Write-Output "found $_" }
+
+      - name: depot_tools
+        shell: pwsh
+        run: |
+          # Chromium's checkouts expect LF files and long paths.
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+          git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$env:RUNNER_TEMP\depot_tools"
+          "$env:RUNNER_TEMP\depot_tools" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          # The first gclient run on Windows installs depot_tools' own
+          # Python and git.
+          & "$env:RUNNER_TEMP\depot_tools\gclient.bat" --version
+
+      - name: Pick ANGLE commit
+        shell: bash
+        run: |
+          REF='${{ inputs.angle_ref }}'
+          if [ -z "$REF" ]; then
+            REF=$(curl -s "https://chromiumdash.appspot.com/fetch_releases?channel=Stable&platform=Windows&num=1" | python -c 'import json,sys; print(json.load(sys.stdin)[0]["hashes"]["angle"])')
+          fi
+          echo "ANGLE commit: $REF"
+          SHORT=${REF:0:10}
+          echo "REF=$REF" >> "$GITHUB_ENV"
+          echo "TAG=angle-windows-$SHORT" >> "$GITHUB_ENV"
+          echo "ASSET=angle-windows-arm64-$SHORT" >> "$GITHUB_ENV"
+
+      - name: Fetch ANGLE
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\src" | Out-Null
+          Set-Location "$env:RUNNER_TEMP\src"
+          git clone https://chromium.googlesource.com/angle/angle angle
+          git -C angle checkout $env:REF
+          @'
+          solutions = [{
+            "name": "angle",
+            "url": "https://chromium.googlesource.com/angle/angle.git",
+            "deps_file": "DEPS",
+            "managed": False,
+          }]
+          target_os = ["win"]
+          '@ | Out-File -FilePath .gclient -Encoding ascii
+          gclient sync --no-history --shallow -j 8
+
+      - name: Build
+        shell: pwsh
+        working-directory: ${{ runner.temp }}\src\angle
+        run: |
+          # Release, static runtime parts inside the two DLLs (no component
+          # build, so no extra DLLs such as zlib to ship). Tests and samples
+          # off: only libEGL and libGLESv2 are needed.
+          $gnArgs = @(
+            'target_os="win"'
+            'target_cpu="arm64"'
+            'is_debug=false'
+            'is_component_build=false'
+            'angle_build_tests=false'
+            'angle_enable_vulkan=false'
+            'angle_enable_swiftshader=false'
+            'angle_enable_gl=false'
+          ) -join ' '
+          gn gen out/win-arm64 "--args=$gnArgs"
+          autoninja -C out/win-arm64 libEGL libGLESv2
+
+      - name: Package
+        shell: bash
+        run: |
+          SRC="$RUNNER_TEMP/src/angle"
+          BIN="$SRC/out/win-arm64"
+          OUT="$GITHUB_WORKSPACE/pkg"
+          mkdir -p "$OUT/lib" "$OUT/include"
+          # Same layout as media_kit's ANGLE archive (see the header).
+          cp "$BIN/libEGL.dll" "$BIN/libGLESv2.dll" "$OUT/"
+          cp "$BIN/libEGL.dll.lib" "$BIN/libGLESv2.dll.lib" "$OUT/lib/"
+          cp "$WINSDK/Redist/D3D/arm64/d3dcompiler_47.dll" "$OUT/"
+          cp -R "$SRC/include/EGL" "$SRC/include/GLES2" "$SRC/include/GLES3" "$SRC/include/KHR" "$OUT/include/"
+          cp "$SRC/LICENSE" "$OUT/LICENSE.ANGLE"
+          echo "$REF" > "$OUT/ANGLE_COMMIT"
+          # Every DLL must be arm64 (PE machine 0xAA64): a wrong toolchain
+          # setting would otherwise only show up as a load failure on the device.
+          python - "$OUT" <<'PY'
+          import struct, sys, pathlib
+          bad = []
+          for f in sorted(pathlib.Path(sys.argv[1]).glob("*.dll")):
+              b = f.read_bytes()[:4096]
+              machine = struct.unpack_from("<H", b, struct.unpack_from("<I", b, 0x3C)[0] + 4)[0]
+              print(f.name, hex(machine))
+              if machine != 0xAA64:
+                  bad.append(f.name)
+          sys.exit(f"not arm64: {bad}" if bad else 0)
+          PY
+          (cd "$OUT" && tar -czf "$GITHUB_WORKSPACE/$ASSET.tar.gz" .)
+          cd "$GITHUB_WORKSPACE"
+          sha256sum "$ASSET.tar.gz" | tee "$ASSET.tar.gz.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}.tar.gz*
+
+      - name: Release
+        if: inputs.publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # Re-running for the same tag replaces the files of the existing
+        # release (--clobber) instead of failing because the tag exists.
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET.tar.gz" "$ASSET.tar.gz.sha256" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "$ASSET.tar.gz" "$ASSET.tar.gz.sha256" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes "ANGLE $REF for Windows arm64 (Direct3D only), in the same layout as media_kit's ANGLE archive, plus the Windows SDK's arm64 d3dcompiler_47.dll."
+          fi
+
+      - name: Check the published file
+        if: inputs.publish
+        shell: bash
+        # Downloads the asset from the release URL and checks it against this
+        # build's hash, then prints both for SV2's arm64 Windows CMake.
+        run: |
+          URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$ASSET.tar.gz"
+          curl -fsSL -o check.tar.gz "$URL"
+          HASH=$(cut -d' ' -f1 "$ASSET.tar.gz.sha256")
+          echo "$HASH  check.tar.gz" | sha256sum -c
+          printf 'URL: %s\nSHA-256: %s\n' "$URL" "$HASH" | tee -a "$GITHUB_STEP_SUMMARY"
